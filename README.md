@@ -4,7 +4,7 @@
 > **Project Status: Active Development**  
 > This project is currently under active development. Developers, researchers, and AI agents are invited to explore the codebase, test native builds, and contribute! See [Contribution Guidelines & Zero-Dependency Rule](#-contribution-guidelines--zero-dependency-rule) below.
 
-**Author:** mohammadzaid/(cluster) <zk-mohammad@proton.me>  
+**Author:** zk-mohammad <zk-mohammad@proton.me>  
 **Organization:** [cluster-lang](https://github.com/cluster-lang)  
 **License:** Cluster Community & Fair-Source License (CCFL v2.0 / Strict-Distribution)  
 
