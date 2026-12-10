@@ -3,29 +3,27 @@
 // Project:     Cluster Ripgrep (High-Performance Recursive Search Engine)
 // Author:      zk-mohammad <zk-mohammad@proton.me>
 // License:     Cluster Community & Fair-Source License (CCFL v2.0)
-// Description: Command-line interface parser, option validator, recursive search dispatcher,
-//              type filter controller, and exit-code manager matching ripgrep CLI conventions.
+// Description: Command-line interface parser, option validator, recursive search
+//              dispatcher with AVX2 SIMD literal scanning, `--ast` semantic symbol
+//              search via `cl2 ide-query`, and ripgrep-compatible exit codes.
 // ==============================================================================
 
 import "src/matcher.cl"
 import "src/walk.cl"
 import "src/printer.cl"
+import "src/ast_search.cl"
 
-// ------------------------------------------------------------------------------
-// Function: print_usage
-// Syntax:   fn print_usage() -> void
-// Purpose:  Displays usage syntax, available switches, and parameter definitions.
-// ------------------------------------------------------------------------------
 fn print_usage():
-    println("cluster-ripgrep (rg) 1.0.0 (LLVM -O3)")
+    println("cluster-ripgrep (rg) 2.0.0 (AVX2 SIMD + AST)")
     println("USAGE:")
     println("    cluster-rg [OPTIONS] <PATTERN> [PATH ...]")
     println("    cluster-rg [OPTIONS] -e <PATTERN> ... [PATH ...]")
+    println("    cluster-rg --ast <SYMBOL_OR_TYPE_QUERY> [PATH ...]")
     println("    cluster-rg [OPTIONS] --files [PATH ...]")
     println("    cluster-rg --type-list")
     println("")
     println("ARGS:")
-    println("    <PATTERN>    A regular expression or literal string to search for")
+    println("    <PATTERN>    A regular expression, literal string, or AST query (--ast)")
     println("    <PATH> ...   A file or directory to search (defaults to current dir)")
     println("")
     println("OPTIONS:")
@@ -37,6 +35,7 @@ fn print_usage():
     println("    -l, --files-with-matches   Only print paths with matching contents")
     println("    -w, --word-regexp          Only match whole words")
     println("    -F, --fixed-strings        Treat PATTERN as a literal string")
+    println("        --ast                  Search AST symbols & types via cl2 ide-query")
     println("    -e, --regexp <PATTERN>     Pattern to search for (supports multiple -e)")
     println("    -C, --context <NUM>        Show NUM lines before and after matches")
     println("    -A, --after-context <NUM>  Show NUM lines after matches")
@@ -58,12 +57,6 @@ fn print_usage():
     println("    -h, --help                 Print help information")
     println("    -V, --version              Print version information")
 
-// ------------------------------------------------------------------------------
-// Function: main
-// Syntax:   fn main() -> int
-// Purpose:  CLI entrypoint. Parses command line switches, executes recursive search,
-//           and returns 0 if matches are found, 1 if no matches are found, or error.
-// ------------------------------------------------------------------------------
 fn main() -> int:
     let num_args: int = len(sys_args)
     if num_args == 0:
@@ -71,8 +64,8 @@ fn main() -> int:
         return 1
 
     let mut pattern: string = ""
-    let mut patterns: vector[string] = []
-    let mut paths: vector[string] = []
+    let patterns: vector[string] = []
+    let paths: vector[string] = []
 
     let mut ignore_case: int = 0
     let mut invert_match: int = 0
@@ -81,6 +74,7 @@ fn main() -> int:
     let mut files_only: int = 0
     let mut word_boundary: int = 0
     let mut fixed_strings: int = 0
+    let mut ast_mode: int = 0
     let mut ctx_before: int = 0
     let mut ctx_after: int = 0
     let mut include_hidden: int = 0
@@ -94,9 +88,9 @@ fn main() -> int:
     let mut replace_str: string = ""
     let mut json_output: int = 0
 
-    let mut type_filters: vector[string] = []
-    let mut type_not_filters: vector[string] = []
-    let mut glob_filters: vector[string] = []
+    let type_filters: vector[string] = []
+    let type_not_filters: vector[string] = []
+    let glob_filters: vector[string] = []
 
     let mut i: int = 0
     while i < num_args:
@@ -105,7 +99,7 @@ fn main() -> int:
             print_usage()
             return 0
         elif arg == "-V" or arg == "--version":
-            println("cluster-ripgrep (rg) 1.0.0 (LLVM -O3)")
+            println("cluster-ripgrep (rg) 2.0.0 (AVX2 SIMD + AST)")
             return 0
         elif arg == "--type-list":
             print_type_list()
@@ -116,6 +110,8 @@ fn main() -> int:
             stats_mode = 1
         elif arg == "--json":
             json_output = 1
+        elif arg == "--ast":
+            ast_mode = 1
         elif arg == "-i" or arg == "--ignore-case":
             ignore_case = 1
         elif arg == "-v" or arg == "--invert-match":
@@ -186,8 +182,7 @@ fn main() -> int:
             if i + 1 < num_args:
                 ctx_before = to_int(sys_args[i + 1])
                 i = i + 1
-        elif len(arg) > 0 and byte_at(arg, 0) == 45: // '-'
-            // Ignore unknown flag
+        elif len(arg) > 0 and byte_at(arg, 0) == 45:
             dummy := 0
         else:
             if pattern == "" and len(patterns) == 0 and files_mode == 0:
@@ -196,13 +191,11 @@ fn main() -> int:
                 paths.push(arg)
         i = i + 1
 
-    // Build WalkOptions
     let walk_opts: WalkOptions = WalkOptions(include_hidden, no_ignore, 0, max_depth, type_filters, type_not_filters, glob_filters)
 
     if len(paths) == 0:
         paths.push(".")
 
-    // If --files mode, just list files and exit
     if files_mode == 1:
         let mut p_i: int = 0
         while p_i < len(paths):
@@ -214,7 +207,43 @@ fn main() -> int:
             p_i = p_i + 1
         return 0
 
-    // Combine multiple -e patterns if provided
+    if ast_mode == 1:
+        if len(patterns) > 0 and pattern == "":
+            pattern = patterns[0]
+        if pattern == "":
+            print_usage()
+            return 1
+        cl2_bin := ast_find_cl2_bin()
+        if len(cl2_bin) == 0:
+            println("cluster-rg: --ast requires `cl2` binary (set CLUSTER_CL2 or add cl2 to PATH)")
+            return 1
+        let p_cfg_ast: PrintConfig = PrintConfig(show_line_num, count_only, files_only, invert_match, color_enabled, ctx_before, ctx_after, max_count, quiet_mode, replace_str, json_output)
+        let mut ast_hits: int = 0
+        let mut ast_files_matched: int = 0
+        let mut ast_files_searched: int = 0
+        let mut ap_i: int = 0
+        while ap_i < len(paths):
+            afiles := walk_directory(paths[ap_i], walk_opts)
+            let mut af_i: int = 0
+            while af_i < len(afiles):
+                f_path := afiles[af_i]
+                ast_files_searched = ast_files_searched + 1
+                m := ast_search_file(f_path, pattern, ignore_case, word_boundary, cl2_bin, p_cfg_ast)
+                if m > 0:
+                    ast_files_matched = ast_files_matched + 1
+                    ast_hits = ast_hits + m
+                    if quiet_mode == 1:
+                        return 0
+                af_i = af_i + 1
+            ap_i = ap_i + 1
+        if stats_mode == 1:
+            println(str(ast_hits) + " matched AST symbols")
+            println(str(ast_files_matched) + " files with matches")
+            println(str(ast_files_searched) + " files searched")
+        if ast_hits > 0:
+            return 0
+        sys_exit(1)
+
     if len(patterns) > 0:
         if pattern != "":
             patterns.push(pattern)
@@ -229,9 +258,8 @@ fn main() -> int:
 
     if pattern == "":
         print_usage()
-        return 1
+        sys_exit(1)
 
-    // Compile regex / literal pattern
     let mut reg: RegexPattern = regex_compile(pattern, ignore_case, word_boundary)
     if fixed_strings == 1:
         reg.is_literal_only = 1
@@ -246,7 +274,7 @@ fn main() -> int:
     while p_idx < len(paths):
         target_path := paths[p_idx]
         files := walk_directory(target_path, walk_opts)
-        
+
         let mut f_idx: int = 0
         let num_files: int = len(files)
         while f_idx < num_files:
@@ -268,4 +296,4 @@ fn main() -> int:
 
     if total_matches > 0:
         return 0
-    return 1
+    sys_exit(1)

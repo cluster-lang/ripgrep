@@ -4,28 +4,12 @@
 // Author:      zk-mohammad <zk-mohammad@proton.me>
 // License:     Cluster Community & Fair-Source License (CCFL v2.0)
 // Description: Terminal formatting, ANSI color rendering, context line buffering,
-//              match replacement, JSON serialization, and file search adhering
-//              to standard ripgrep output conventions.
+//              AVX2 SIMD literal buffer prefilter, match replacement, JSON lines,
+//              and borrow-checked file search matching ripgrep conventions.
 // ==============================================================================
 
 import "src/matcher.cl"
 
-// ------------------------------------------------------------------------------
-// Model:   PrintConfig
-// Purpose: Configures terminal output formatting and display filters.
-// Fields:
-//   show_line_numbers: 1 to print line numbers preceding matched lines
-//   count_only:        1 (-c) to only output total match count per file
-//   files_only:        1 (-l) to only print filenames containing matches
-//   invert_match:      1 (-v) to select non-matching lines
-//   color_enabled:     1 to render ANSI escape codes for file paths, line numbers, and matches
-//   context_before:    Number of leading context lines (-B)
-//   context_after:     Number of trailing context lines (-A)
-//   max_count:         Maximum matches to display per file (-m) (0 = unlimited)
-//   quiet:             1 (-q) to suppress all normal output
-//   replace_str:       Replacement string (-r) for matched spans
-//   json_output:       1 (--json) to emit ripgrep-compatible JSON messages
-// ------------------------------------------------------------------------------
 model PrintConfig:
     show_line_numbers: int
     count_only: int
@@ -39,57 +23,44 @@ model PrintConfig:
     replace_str: string
     json_output: int
 
-// ------------------------------------------------------------------------------
-// Function: print_config_default
-// Syntax:   fn print_config_default() -> PrintConfig
-// Purpose:  Returns standard default output configuration.
-// ------------------------------------------------------------------------------
 fn print_config_default() -> PrintConfig:
     return PrintConfig(1, 0, 0, 0, 1, 0, 0, 0, 0, "", 0)
 
-// ------------------------------------------------------------------------------
-// ANSI Terminal Color Codes
-// ------------------------------------------------------------------------------
 fn color_magenta() -> string: return chr(27) + "[35m"
 fn color_green() -> string: return chr(27) + "[32m"
 fn color_bold_red() -> string: return chr(27) + "[1;31m"
+fn color_cyan() -> string: return chr(27) + "[36m"
 fn color_reset() -> string: return chr(27) + "[0m"
 
-// ------------------------------------------------------------------------------
-// Function: split_lines
-// Syntax:   fn split_lines(content: string) -> vector[string]
-// Purpose:  Splits a string buffer into discrete lines separated by LF, stripping CR.
-// ------------------------------------------------------------------------------
+// Zero-concat line splitter using direct raw-pointer scans + substring slices
 fn split_lines(content: string) -> vector[string]:
     let lines: vector[string] = []
     let sz: int = len(content)
-    let mut cur: string = ""
+    let mut start: int = 0
     let mut i: int = 0
-    while i < sz:
-        b := byte_at(content, i)
-        if b == 10: // '\n'
-            if len(cur) > 0:
-                if byte_at(cur, len(cur) - 1) == 13:
-                    cur = substring(cur, 0, len(cur) - 1)
-            lines.push(cur)
-            cur = ""
-        else:
-            cur = cur + chr(b)
-        i = i + 1
 
-    if len(cur) > 0:
-        if byte_at(cur, len(cur) - 1) == 13:
-            cur = substring(cur, 0, len(cur) - 1)
-        lines.push(cur)
+    unsafe:
+        p := str_cstr(content)
+        while i < sz:
+            b := ptr_read_u8(ptr_add(p, i))
+            if b == 10:
+                let mut end_i: int = i
+                if end_i > start:
+                    if ptr_read_u8(ptr_add(p, end_i - 1)) == 13:
+                        end_i = end_i - 1
+                lines.push(substring(content, start, end_i - start))
+                start = i + 1
+            i = i + 1
+
+        if sz > start:
+            let mut end_i: int = sz
+            if ptr_read_u8(ptr_add(p, end_i - 1)) == 13:
+                end_i = end_i - 1
+            lines.push(substring(content, start, end_i - start))
 
     return lines
 
-// ------------------------------------------------------------------------------
-// Function: replace_spans_in_line
-// Syntax:   fn replace_spans_in_line(line: string, spans: vector[MatchSpan], repl: string) -> string
-// Purpose:  Substitutes matched spans in a line with a user-specified replacement string.
-// ------------------------------------------------------------------------------
-fn replace_spans_in_line(line: string, spans: vector[MatchSpan], repl: string) -> string:
+fn replace_spans_in_line(line: string, &spans: vector[MatchSpan], repl: string) -> string:
     if len(spans) == 0:
         return line
     let mut out: string = ""
@@ -107,12 +78,7 @@ fn replace_spans_in_line(line: string, spans: vector[MatchSpan], repl: string) -
         out = out + substring(line, last_idx, len(line) - last_idx)
     return out
 
-// ------------------------------------------------------------------------------
-// Function: highlight_line
-// Syntax:   fn highlight_line(line: string, spans: vector[MatchSpan], color_enabled: int) -> string
-// Purpose:  Injects bold red ANSI styling around byte spans corresponding to pattern hits.
-// ------------------------------------------------------------------------------
-fn highlight_line(line: string, spans: vector[MatchSpan], color_enabled: int) -> string:
+fn highlight_line(line: string, &spans: vector[MatchSpan], color_enabled: int) -> string:
     if color_enabled == 0:
         return line
     if len(spans) == 0:
@@ -127,7 +93,7 @@ fn highlight_line(line: string, spans: vector[MatchSpan], color_enabled: int) ->
         let sp: MatchSpan = spans[i]
         if sp.start_pos > last_idx:
             out = out + substring(line, last_idx, sp.start_pos - last_idx)
-        
+
         out = out + color_bold_red()
         out = out + substring(line, sp.start_pos, sp.end_pos - sp.start_pos)
         out = out + color_reset()
@@ -139,20 +105,246 @@ fn highlight_line(line: string, spans: vector[MatchSpan], color_enabled: int) ->
 
     return out
 
-// ------------------------------------------------------------------------------
-// Function: search_file
-// Syntax:   fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int
-// Purpose:  Reads a file, runs line-by-line pattern matching, applies context windowing
-//           (-A, -B, -C), renders ANSI color highlights, supports -m, -q, -r, and --json.
-// ------------------------------------------------------------------------------
-fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int:
+fn _print_matched_hits(filepath: string, &cfg: PrintConfig, match_count: int, &matched_line_indices: vector[int], &matched_line_texts: vector[string], &matched_results: vector[MatchResult]):
+    if cfg.quiet == 1:
+        return
+
+    if cfg.files_only == 1:
+        if cfg.color_enabled == 1:
+            println(color_magenta() + filepath + color_reset())
+        else:
+            println(filepath)
+        return
+
+    if cfg.count_only == 1:
+        if cfg.color_enabled == 1:
+            println(color_magenta() + filepath + color_reset() + ":" + str(match_count))
+        else:
+            println(filepath + ":" + str(match_count))
+        return
+
+    if cfg.json_output == 1:
+        let mut j_idx: int = 0
+        while j_idx < len(matched_line_indices):
+            l_num := matched_line_indices[j_idx]
+            l_text := matched_line_texts[j_idx]
+            println("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"" + filepath + "\"},\"lines\":{\"text\":\"" + l_text + "\\n\"},\"line_number\":" + str(l_num + 1) + "}}")
+            j_idx = j_idx + 1
+        return
+
+    let mut m_idx: int = 0
+    let total_matches: int = len(matched_line_indices)
+    while m_idx < total_matches:
+        line_num := matched_line_indices[m_idx]
+        let res: MatchResult = matched_results[m_idx]
+        line_content := matched_line_texts[m_idx]
+
+        let mut displayed_line: string = ""
+        if len(cfg.replace_str) > 0:
+            displayed_line = replace_spans_in_line(line_content, res.spans, cfg.replace_str)
+        else:
+            displayed_line = highlight_line(line_content, res.spans, cfg.color_enabled)
+
+        let mut line_str: string = ""
+        if cfg.show_line_numbers == 1:
+            if cfg.color_enabled == 1:
+                line_str = color_green() + str(line_num + 1) + color_reset() + ":"
+            else:
+                line_str = str(line_num + 1) + ":"
+
+        if cfg.color_enabled == 1:
+            println(color_magenta() + filepath + color_reset() + ":" + line_str + displayed_line)
+        else:
+            println(filepath + ":" + line_str + displayed_line)
+
+        m_idx = m_idx + 1
+
+// Fast AVX2 SIMD whole-buffer literal search (case-sensitive, no context/invert)
+fn search_file_literal_simd(filepath: string, content: string, &reg: RegexPattern, &cfg: PrintConfig) -> int:
+    let sz: int = len(content)
+    let plen: int = reg.bm.pat_len
+    if plen == 0 or sz < plen:
+        return 0
+
+    let pat: string = reg.bm.pat
+    let p0: int = byte_at(pat, 0)
+    let limit: int = sz - plen + 1
+
+    let pat_vec: U8x32 = simd_splat_u8x32(p0)
+    let nl_vec: U8x32 = simd_splat_u8x32(10)
+
+    let mut match_count: int = 0
+    let matched_line_indices: vector[int] = []
+    let matched_line_texts: vector[string] = []
+    let matched_results: vector[MatchResult] = []
+
+    let mut pos: int = 0
+    let mut line_num: int = 0
+    let mut hit_max: int = 0
+    let mut track_lines: int = 0
+    if cfg.count_only == 0 and cfg.files_only == 0 and cfg.quiet == 0 and (cfg.show_line_numbers == 1 or cfg.json_output == 1):
+        track_lines = 1
+    let mut fast_count: int = 0
+    if (cfg.count_only == 1 or cfg.files_only == 1 or cfg.quiet == 1) and reg.word_boundary == 0:
+        fast_count = 1
+
+    unsafe:
+        p_base := str_cstr(content)
+        p_pat := str_cstr(pat)
+
+        while pos + 32 <= limit and hit_max == 0:
+            p_cur := ptr_add(p_base, pos)
+            m_pat := simd_u8x32_eq_mask(p_cur, pat_vec.p)
+            if m_pat == 0:
+                if track_lines == 1:
+                    m_nl := simd_u8x32_eq_mask(p_cur, nl_vec.p)
+                    if m_nl != 0:
+                        line_num = line_num + popcount_u32(m_nl)
+                pos = pos + 32
+            else:
+                let chunk_end: int = pos + 32
+                let mut k: int = pos
+                let mut jumped: int = 0
+                while k < chunk_end:
+                    b := ptr_read_u8(ptr_add(p_base, k))
+                    if b == 10:
+                        if track_lines == 1:
+                            line_num = line_num + 1
+                        k = k + 1
+                    elif b == p0:
+                        let mut full_ok: int = 1
+                        let mut pj: int = 1
+                        while pj < plen:
+                            if ptr_read_u8(ptr_add(p_base, k + pj)) != ptr_read_u8(ptr_add(p_pat, pj)):
+                                full_ok = 0
+                                break
+                            pj = pj + 1
+
+                        if full_ok == 1:
+                            let mut le: int = k + plen
+                            while le < sz and ptr_read_u8(ptr_add(p_base, le)) != 10:
+                                le = le + 1
+
+                            if fast_count == 1:
+                                match_count = match_count + 1
+                                if cfg.quiet == 1:
+                                    pat_vec.release()
+                                    nl_vec.release()
+                                    return 1
+                                if cfg.files_only == 1 or (cfg.max_count > 0 and match_count >= cfg.max_count):
+                                    hit_max = 1
+                            else:
+                                let mut ls: int = k
+                                while ls > 0 and ptr_read_u8(ptr_add(p_base, ls - 1)) != 10:
+                                    ls = ls - 1
+                                let mut disp_len: int = le - ls
+                                if disp_len > 0 and ptr_read_u8(ptr_add(p_base, le - 1)) == 13:
+                                    disp_len = disp_len - 1
+                                line_text := substring(content, ls, disp_len)
+                                res := bm_find_in_line(reg.bm, line_text, reg.word_boundary)
+                                if res.matched == 1:
+                                    match_count = match_count + 1
+                                    if cfg.quiet == 1:
+                                        pat_vec.release()
+                                        nl_vec.release()
+                                        return 1
+                                    if cfg.count_only == 0 and cfg.files_only == 0:
+                                        matched_line_indices.push(line_num)
+                                        matched_line_texts.push(line_text)
+                                        matched_results.push(res)
+                                    if cfg.files_only == 1 or (cfg.max_count > 0 and match_count >= cfg.max_count):
+                                        hit_max = 1
+
+                            if le < sz:
+                                if track_lines == 1:
+                                    line_num = line_num + 1
+                                pos = le + 1
+                            else:
+                                pos = sz
+                            jumped = 1
+                            break
+                        else:
+                            k = k + 1
+                    else:
+                        k = k + 1
+
+                if jumped == 0:
+                    pos = chunk_end
+
+        while pos < limit and hit_max == 0:
+            b := ptr_read_u8(ptr_add(p_base, pos))
+            if b == 10:
+                line_num = line_num + 1
+                pos = pos + 1
+            elif b == p0:
+                let mut full_ok: int = 1
+                let mut pj: int = 1
+                while pj < plen:
+                    if ptr_read_u8(ptr_add(p_base, pos + pj)) != ptr_read_u8(ptr_add(p_pat, pj)):
+                        full_ok = 0
+                        break
+                    pj = pj + 1
+
+                if full_ok == 1:
+                    let mut ls: int = pos
+                    while ls > 0 and ptr_read_u8(ptr_add(p_base, ls - 1)) != 10:
+                        ls = ls - 1
+                    let mut le: int = pos + plen
+                    while le < sz and ptr_read_u8(ptr_add(p_base, le)) != 10:
+                        le = le + 1
+
+                    let mut disp_len: int = le - ls
+                    if disp_len > 0 and ptr_read_u8(ptr_add(p_base, le - 1)) == 13:
+                        disp_len = disp_len - 1
+
+                    line_text := substring(content, ls, disp_len)
+                    res := bm_find_in_line(reg.bm, line_text, reg.word_boundary)
+                    if res.matched == 1:
+                        match_count = match_count + 1
+                        if cfg.quiet == 1:
+                            pat_vec.release()
+                            nl_vec.release()
+                            return 1
+                        if cfg.count_only == 0 and cfg.files_only == 0:
+                            matched_line_indices.push(line_num)
+                            matched_line_texts.push(line_text)
+                            matched_results.push(res)
+                        if cfg.files_only == 1 or (cfg.max_count > 0 and match_count >= cfg.max_count):
+                            hit_max = 1
+
+                    if le < sz:
+                        line_num = line_num + 1
+                        pos = le + 1
+                    else:
+                        pos = sz
+                else:
+                    pos = pos + 1
+            else:
+                pos = pos + 1
+
+    pat_vec.release()
+    nl_vec.release()
+
+    if match_count == 0:
+        return 0
+
+    _print_matched_hits(filepath, cfg, match_count, matched_line_indices, matched_line_texts, matched_results)
+    return match_count
+
+fn search_file(filepath: string, &reg: RegexPattern, &cfg: PrintConfig) -> int:
     content := file_read(filepath)
+
+    // Use AVX2 SIMD literal fast path when eligible
+    if reg.is_literal_only == 1 and reg.ignore_case == 0 and cfg.invert_match == 0 and cfg.context_before == 0 and cfg.context_after == 0 and len(reg.bm.pat) > 0:
+        if string_contains(reg.bm.pat, "\n") == 0 and string_contains(reg.bm.pat, "\r") == 0:
+            return search_file_literal_simd(filepath, content, reg, cfg)
+
     lines := split_lines(content)
     num_lines := len(lines)
 
     let mut match_count: int = 0
-    let mut matched_line_indices: vector[int] = []
-    let mut matched_results: vector[MatchResult] = []
+    let matched_line_indices: vector[int] = []
+    let matched_results: vector[MatchResult] = []
 
     let mut i: int = 0
     while i < num_lines:
@@ -180,11 +372,9 @@ fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int:
     if match_count == 0:
         return 0
 
-    // Mode: -q / --quiet
     if cfg.quiet == 1:
         return match_count
 
-    // Mode: -l / --files-with-matches
     if cfg.files_only == 1:
         if cfg.color_enabled == 1:
             println(color_magenta() + filepath + color_reset())
@@ -192,7 +382,6 @@ fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int:
             println(filepath)
         return match_count
 
-    // Mode: -c / --count
     if cfg.count_only == 1:
         if cfg.color_enabled == 1:
             println(color_magenta() + filepath + color_reset() + ":" + str(match_count))
@@ -200,7 +389,6 @@ fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int:
             println(filepath + ":" + str(match_count))
         return match_count
 
-    // Mode: --json
     if cfg.json_output == 1:
         let mut j_idx: int = 0
         while j_idx < len(matched_line_indices):
@@ -210,7 +398,6 @@ fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int:
             j_idx = j_idx + 1
         return match_count
 
-    // Mode: Standard match output with optional context lines (-C, -A, -B)
     let mut last_printed_idx: int = -1
     let mut m_idx: int = 0
     let total_matches: int = len(matched_line_indices)
@@ -219,7 +406,6 @@ fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int:
         line_num := matched_line_indices[m_idx]
         let res: MatchResult = matched_results[m_idx]
 
-        // Context before
         let mut ctx_start: int = line_num - cfg.context_before
         if ctx_start < 0:
             ctx_start = 0
@@ -241,14 +427,13 @@ fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int:
                 last_printed_idx = c_i
             c_i = c_i + 1
 
-        // Matched line
-        let mut line_content: string = lines[line_num]
+        line_content := lines[line_num]
         let mut displayed_line: string = ""
         if len(cfg.replace_str) > 0:
             displayed_line = replace_spans_in_line(line_content, res.spans, cfg.replace_str)
         else:
             displayed_line = highlight_line(line_content, res.spans, cfg.color_enabled)
-        
+
         let mut line_str: string = ""
         if cfg.show_line_numbers == 1:
             if cfg.color_enabled == 1:
@@ -262,7 +447,6 @@ fn search_file(filepath: string, reg: RegexPattern, cfg: PrintConfig) -> int:
             println(filepath + ":" + line_str + displayed_line)
         last_printed_idx = line_num
 
-        // Context after
         let mut ctx_end: int = line_num + cfg.context_after
         if ctx_end >= num_lines:
             ctx_end = num_lines - 1

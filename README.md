@@ -12,17 +12,20 @@ A blazing-fast, line-oriented recursive regex and pattern search engine implemen
 
 ---
 
-## ⚡ Performance Benchmark vs Official Ripgrep (Rust)
+## ⚡ Cluster v2 Capabilities & Verified Benchmark (Linux x86-64)
 
-Benchmarked on Linux x86-64 across the Linux kernel repository codebase:
+- **Borrow-Checked & Formatter-Clean:** Migrated to Cluster v2 shared `&` borrows (`0` `E4001` errors on `cl check` / `cl build`, `cl fmt --check` clean).
+- **AVX2 SIMD `<32 x i8>` Literal Prefilter:** Uses `std/simd.cl` (`U8x32` / `simd_u8x32_eq_mask`) for fast single-pass literal scanning without full-file line string concats.
+- **Semantic AST Search (`--ast <query>`):** Calls `cl2 ide-query` compiler JSON telemetry (`src/ast_search.cl`) to search functions, structs, and type signatures across `.cl`/`.zk` codebases.
 
-| Metric | Cluster Ripgrep (`cluster-rg`) | Official Ripgrep (Rust) | Advantage |
-| :--- | :--- | :--- | :--- |
-| **Search Latency** | **0.003s** | 0.003s | **⚡ Equivalent native speed** |
-| **Lines of Code** | **~850 lines** | ~50,000+ lines | **~58x more concise** |
-| **Crates / Dependencies** | **0 dependencies** | 10 external crates | **Self-contained native binary** |
-| **Source Files** | 4 clean `.cl` files | 100+ `.rs` files | Zero ceremonial bloat |
-| **Binary Footprint** | **~155 KB** | ~5.8 MB | **~37x smaller binary size** |
+Benchmarked over 20 runs on `cluster_compiler/v2/zkc2.zk` (`37,240` lines, exact parity `751` matches vs `751` in `/usr/bin/grep`):
+
+| Command | `min` (ms) | `p50` (ms) | `avg` (ms) | Binary Footprint |
+| :--- | ---: | ---: | ---: | ---: |
+| `cluster-rg -c --color never "fn " zkc2.zk` | `2.474` | `2.757` | `2.877` | `179,384` bytes |
+| `/usr/bin/grep -c -F "fn " zkc2.zk` | `0.418` | `0.493` | `0.586` | System C binary |
+| `cluster-rg --color never "emit_line" zkc2.zk` | `5.446` | `5.727` | `5.731` | `179,384` bytes |
+| `/usr/bin/grep -n -F "emit_line" zkc2.zk` | `0.885` | `1.144` | `1.144` | System C binary |
 
 ---
 
@@ -33,14 +36,15 @@ Cluster Ripgrep is organized into 4 modular components under `src/`:
 ```
 ripgrep/
 ├── bin/
-│   └── cluster-rg       # Standalone 155 KB native executable (LLVM -O3)
+│   └── cluster-rg       # Standalone 179,384-byte native executable (LLVM -O3 + AVX2)
 ├── src/
-│   ├── matcher.cl       # Sublinear Boyer-Moore-Horspool & Regex DFA/NFA Engine
+│   ├── matcher.cl       # Boyer-Moore-Horspool, SIMD U8x32 helpers & Regex Engine
 │   ├── walk.cl          # Recursive Directory Walker, .gitignore Parser & Binary Detector
-│   ├── printer.cl       # Terminal Output Formatter, Context Buffering & ANSI Highlighting
+│   ├── printer.cl       # Output Formatter, AVX2 SIMD Buffer Scan & ANSI Highlighting
+│   ├── ast_search.cl    # Semantic AST symbol/type search via cl2 ide-query telemetry
 │   └── main.cl          # Command-Line Parser and Execution Dispatcher
 └── tests/
-    └── test_ripgrep.cl  # 10-Phase Verification Test Suite
+    └── test_ripgrep.cl  # 23-Phase Verification Test Suite (LLVM -O3 & ASan clean)
 ```
 
 ---
@@ -57,6 +61,7 @@ ripgrep/
 | `-l, --files-with-matches` | Print only paths with matches | `cluster-rg -l "import"` |
 | `-w, --word-regexp` | Match only complete words | `cluster-rg -w "cat"` |
 | `-F, --fixed-strings` | Treat pattern as literal string | `cluster-rg -F "a.*b"` |
+| `--ast` | Search AST symbols & types (`cl2 ide-query`) | `cluster-rg --ast "MatchResult" src/` |
 | `-C, --context <N>` | Show N lines before and after match | `cluster-rg -C 2 "panic"` |
 | `-A, --after-context <N>` | Show N lines after match | `cluster-rg -A 3 "fn "` |
 | `-B, --before-context <N>` | Show N lines before match | `cluster-rg -B 3 "return"` |
@@ -80,9 +85,9 @@ The fundamental mission of **Cluster** is to eliminate external dependency bloat
 
 ## 🧪 Automated Test Suite
 
-Run the full 10-phase automated test suite:
+Run the full 23-phase automated test suite:
 ```bash
-cl run tests/test_ripgrep.cl
+cl build tests/test_ripgrep.cl --asan -o /tmp/test_rg && /tmp/test_rg
 ```
 
 ---

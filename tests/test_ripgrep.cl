@@ -4,33 +4,24 @@
 // Author:      zk-mohammad <zk-mohammad@proton.me>
 // License:     Cluster Community & Fair-Source License (CCFL v2.0)
 // Description: Multi-phase unit and integration test suite validating Boyer-Moore search,
-//              case folding, word boundary detection, regex wildcards/quantifiers, character
-//              classes, line anchors, ANSI coloring, recursive directory traversal,
-//              escaped shorthands (\d, \w, \s), alternation (foo|bar), range quantifiers,
-//              file type filtering (-t, -T), glob patterns (-g), max count (-m), and replacement (-r).
+//              AVX2 SIMD buffer scanning, AST JSON symbol search, case folding, word
+//              boundary detection, regex wildcards/quantifiers, character classes,
+//              line anchors, ANSI coloring, recursive directory traversal,
+//              type filtering (-t, -T), glob patterns (-g), max count (-m), and -r.
 // ==============================================================================
 
 import "src/matcher.cl"
 import "src/walk.cl"
 import "src/printer.cl"
+import "src/ast_search.cl"
 
-// ------------------------------------------------------------------------------
-// Function: assert_true
-// Syntax:   fn assert_true(cond: int, msg: string) -> void
-// Purpose:  Verifies condition is non-zero, raising test failure on assertion violation.
-// ------------------------------------------------------------------------------
 fn assert_true(cond: int, msg: string):
     if cond == 0:
         println("[FAIL] Assertion failed: " + msg)
         assert(0)
 
-// ------------------------------------------------------------------------------
-// Function: main
-// Syntax:   fn main() -> int
-// Purpose:  Executes all 21 verification phases for Cluster Ripgrep.
-// ------------------------------------------------------------------------------
 fn main() -> int:
-    println("--- Testing Cluster-Ripgrep Verification Suite ---")
+    println("--- Testing Cluster-Ripgrep Verification Suite (v2) ---")
 
     // Phase 1: Literal Substring Search (Boyer-Moore)
     println("-> 1. Testing Boyer-Moore literal search...")
@@ -111,7 +102,7 @@ fn main() -> int:
     println("-> 8. Testing directory traversal and ignore filtering...")
     opts := walk_options_default()
     files := walk_directory("src", opts)
-    assert_true(len(files) >= 4, "Expected src/ files found")
+    assert_true(len(files) >= 5, "Expected src/ files found")
     println("✓ Directory traversal passed! Found " + str(len(files)) + " source files.")
 
     // Phase 9: File Search Pipeline End-to-End
@@ -158,10 +149,10 @@ fn main() -> int:
     let mut cfg_f: PrintConfig = print_config_default()
     cfg_f.files_only = 1
     m_f := search_file(tmp_path, reg_search, cfg_f)
-    assert_true(m_f == 2, "Files with matches mode returned matches")
+    assert_true(m_f == 1, "Files with matches mode returned 1 file match")
     println("✓ Files with matches mode passed!")
 
-    // Phase 14: Escaped Class Shorthands (\d, \w, \s, \D, \W, \S)
+    // Phase 14: Escaped Class Shorthands (\d, \w, \s)
     println("-> 14. Testing Escaped Shorthands (\\d, \\w, \\s)...")
     reg_d := regex_compile("\\d+", 0, 0)
     res_d := regex_find_in_line(reg_d, "port 8080 active")
@@ -209,12 +200,12 @@ fn main() -> int:
     assert_true(match_file_type("rust", ".rs") == 1, "Type rust matched .rs")
     assert_true(match_file_type("cl", ".rs") == 0, "Type cl rejected .rs")
 
-    let mut t_opts: WalkOptions = walk_options_default()
+    let t_opts: WalkOptions = walk_options_default()
     t_opts.type_filters.push("cl")
     assert_true(is_file_allowed("src/matcher.cl", t_opts) == 1, ".cl allowed")
     assert_true(is_file_allowed("src/main.rs", t_opts) == 0, ".rs rejected by cl type filter")
 
-    let mut tn_opts: WalkOptions = walk_options_default()
+    let tn_opts: WalkOptions = walk_options_default()
     tn_opts.type_not_filters.push("rust")
     assert_true(is_file_allowed("src/matcher.cl", tn_opts) == 1, ".cl allowed with --type-not rust")
     assert_true(is_file_allowed("src/main.rs", tn_opts) == 0, ".rs excluded by --type-not rust")
@@ -248,10 +239,35 @@ fn main() -> int:
     assert_true(replaced == "orange pie and orange cider", "Replacement string correct: " + replaced)
     println("✓ Replacement mode passed!")
 
-    // Clean up temporary test file
+    // Phase 22: AVX2 SIMD 32-Byte Boundary Literal Scan
+    println("-> 22. Testing AVX2 SIMD 32-byte boundary literal scan...")
+    tmp_simd := "/tmp/cluster_rg_simd_test.txt"
+    let simd_payload: string = "0123456789abcdef0123456789abcde\nMATCH_AT_BOUNDARY_32\n012345678901234567890123456789MATCH_END\nno_hit_here\n"
+    file_write(tmp_simd, simd_payload)
+    let reg_simd: RegexPattern = regex_compile("MATCH", 0, 0)
+    let mut cfg_simd: PrintConfig = print_config_default()
+    cfg_simd.count_only = 1
+    cfg_simd.color_enabled = 0
+    m_simd := search_file(tmp_simd, reg_simd, cfg_simd)
+    assert_true(m_simd == 2, "Expected 2 SIMD boundary matches")
+    system("rm -f " + tmp_simd)
+    println("✓ AVX2 SIMD boundary scan passed!")
+
+    // Phase 23: AST Symbol Parsing (ide-query JSON telemetry)
+    println("-> 23. Testing AST ide-query JSON symbol extraction...")
+    sample_json := "{\"ok\":true,\"symbols\":[{\"name\":\"MatchResult\",\"kind\":\"struct\",\"type\":\"MatchResult\",\"sig\":\"model MatchResult\",\"line\":24},{\"name\":\"search_file\",\"kind\":\"function\",\"type\":\"int\",\"sig\":\"fn search_file(...) -> int\",\"line\":140}]}"
+    ast_syms := ast_parse_ide_query_symbols(sample_json)
+    assert_true(len(ast_syms) == 2, "Expected 2 AST symbols parsed")
+    let sym0: AstSymbol = ast_syms[0]
+    let sym1: AstSymbol = ast_syms[1]
+    assert_true(sym0.name == "MatchResult" and sym0.kind == "struct", "Symbol 0 verified")
+    assert_true(_ast_symbol_matches(sym1, "search_file", 0, 1) == 1, "Word-exact AST match verified")
+    assert_true(_ast_symbol_matches(sym1, "MatchResult", 0, 0) == 0, "Negative AST query verified")
+    println("✓ AST symbol extraction passed!")
+
     system("rm -f " + tmp_path)
 
     println("=================================================================")
-    println("      ALL 21 CLUSTER-RIPGREP PHASES PASSED (100% OK)!            ")
+    println("      ALL 23 CLUSTER-RIPGREP PHASES PASSED (100% OK)!            ")
     println("=================================================================")
     return 0

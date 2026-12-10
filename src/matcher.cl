@@ -3,47 +3,31 @@
 // Project:     Cluster Ripgrep (High-Performance Recursive Search Engine)
 // Author:      zk-mohammad <zk-mohammad@proton.me>
 // License:     Cluster Community & Fair-Source License (CCFL v2.0)
-// Description: Complete high-speed Boyer-Moore-Horspool substring search and regular
-//              expression engine with DFA/NFA evaluation, greedy range quantifiers,
-//              character classes, word boundary (\b) assertions, alternation (foo|bar),
-//              and match span extraction matching ripgrep specifications.
+// Description: Complete high-speed Boyer-Moore-Horspool substring search, AVX2 SIMD
+//              prefilter helpers (std/simd.cl), and DFA/NFA regular expression
+//              engine with borrow-checked shared references.
 // ==============================================================================
 
-// ------------------------------------------------------------------------------
-// Model:   MatchSpan
-// Purpose: Stores the 0-indexed byte offset range [start_pos, end_pos) of a matched token.
-// ------------------------------------------------------------------------------
+import "std/simd.cl"
+
 model MatchSpan:
     start_pos: int
     end_pos: int
 
-// ------------------------------------------------------------------------------
-// Model:   MatchResult
-// Purpose: Encapsulates the overall result of a line search and all matched spans.
-// ------------------------------------------------------------------------------
 model MatchResult:
     matched: int
     spans: vector[MatchSpan]
 
-// ------------------------------------------------------------------------------
-// Helper: byte_to_lower
-// ------------------------------------------------------------------------------
 fn byte_to_lower(b: int) -> int:
     if b >= 65 and b <= 90:
         return b + 32
     return b
 
-// ------------------------------------------------------------------------------
-// Helper: is_word_char
-// ------------------------------------------------------------------------------
 fn is_word_char(b: int) -> int:
     if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95:
         return 1
     return 0
 
-// ------------------------------------------------------------------------------
-// Helper: is_word_boundary
-// ------------------------------------------------------------------------------
 fn is_word_boundary(line: string, idx: int) -> int:
     llen := len(line)
     let mut prev_is_w: int = 0
@@ -87,7 +71,7 @@ fn bm_compile(pattern: string, ignore_case: int) -> BmPattern:
 
     return BmPattern(pattern, plen, ignore_case, s)
 
-fn bm_find_in_line(bm: BmPattern, line: string, word_boundary: int) -> MatchResult:
+fn bm_find_in_line(&bm: BmPattern, line: string, word_boundary: int) -> MatchResult:
     let empty_spans: vector[MatchSpan] = []
     plen := bm.pat_len
     llen := len(line)
@@ -96,59 +80,105 @@ fn bm_find_in_line(bm: BmPattern, line: string, word_boundary: int) -> MatchResu
     if llen < plen:
         return MatchResult(0, empty_spans)
 
-    let mut spans: vector[MatchSpan] = []
+    let spans: vector[MatchSpan] = []
     let mut i: int = 0
-    while i <= llen - plen:
-        let mut j: int = plen - 1
-        let mut match_ok: int = 1
-        while j >= 0:
-            let mut c_line: int = byte_at(line, i + j)
-            let mut c_pat: int = byte_at(bm.pat, j)
-            if bm.ignore_case == 1:
-                c_line = byte_to_lower(c_line)
-                c_pat = byte_to_lower(c_pat)
-            if c_line != c_pat:
-                match_ok = 0
-                break
-            j = j - 1
 
-        if match_ok == 1:
-            let mut is_word_ok: int = 1
-            if word_boundary == 1:
-                if is_word_boundary(line, i) == 0 or is_word_boundary(line, i + plen) == 0:
-                    is_word_ok = 0
+    // Fast exact-byte path using raw pointers
+    if bm.ignore_case == 0:
+        unsafe:
+            lp := str_cstr(line)
+            pp := str_cstr(bm.pat)
+            while i <= llen - plen:
+                let mut j: int = plen - 1
+                let mut match_ok: int = 1
+                while j >= 0:
+                    if ptr_read_u8(ptr_add(lp, i + j)) != ptr_read_u8(ptr_add(pp, j)):
+                        match_ok = 0
+                        break
+                    j = j - 1
 
-            if is_word_ok == 1:
-                spans.push(MatchSpan(i, i + plen))
-                i = i + plen
+                if match_ok == 1:
+                    let mut is_word_ok: int = 1
+                    if word_boundary == 1:
+                        if is_word_boundary(line, i) == 0 or is_word_boundary(line, i + plen) == 0:
+                            is_word_ok = 0
+
+                    if is_word_ok == 1:
+                        spans.push(MatchSpan(i, i + plen))
+                        i = i + plen
+                    else:
+                        i = i + 1
+                else:
+                    last_b := ptr_read_u8(ptr_add(lp, i + plen - 1))
+                    let mut step: int = plen
+                    if last_b >= 0 and last_b < 256:
+                        step = bm.shift[last_b]
+                    i = i + step
+    else:
+        while i <= llen - plen:
+            let mut j: int = plen - 1
+            let mut match_ok: int = 1
+            while j >= 0:
+                let c_line: int = byte_to_lower(byte_at(line, i + j))
+                let c_pat: int = byte_to_lower(byte_at(bm.pat, j))
+                if c_line != c_pat:
+                    match_ok = 0
+                    break
+                j = j - 1
+
+            if match_ok == 1:
+                let mut is_word_ok: int = 1
+                if word_boundary == 1:
+                    if is_word_boundary(line, i) == 0 or is_word_boundary(line, i + plen) == 0:
+                        is_word_ok = 0
+
+                if is_word_ok == 1:
+                    spans.push(MatchSpan(i, i + plen))
+                    i = i + plen
+                else:
+                    i = i + 1
             else:
-                i = i + 1
-        else:
-            let mut last_b: int = byte_at(line, i + plen - 1)
-            if bm.ignore_case == 1:
-                last_b = byte_to_lower(last_b)
-            let mut step: int = plen
-            if last_b >= 0 and last_b < 256:
-                step = bm.shift[last_b]
-            i = i + step
+                let last_b: int = byte_to_lower(byte_at(line, i + plen - 1))
+                let mut step: int = plen
+                if last_b >= 0 and last_b < 256:
+                    step = bm.shift[last_b]
+                i = i + step
 
     if len(spans) > 0:
         return MatchResult(1, spans)
     return MatchResult(0, empty_spans)
+
+// Fill a 32-byte AVX2 probe vector with byte b
+fn simd_splat_u8x32(b: int) -> U8x32:
+    let vec: U8x32 = U8x32.alloc()
+    let mut i: int = 0
+    while i < 32:
+        vec.set(i, b)
+        i = i + 1
+    return vec
+
+// Count set bits in 32-bit mask using Brian Kernighan bit-clearing
+fn popcount_u32(mask: int) -> int:
+    let mut m: int = mask & 4294967295
+    let mut c: int = 0
+    while m != 0:
+        m = m & (m - 1)
+        c = c + 1
+    return c
 
 // ==============================================================================
 // Complete Regular Expression Engine
 // ==============================================================================
 
 model RegexAtom:
-    kind: string       // "char", "dot", "class", "boundary", "non_boundary"
+    kind: string
     ch: int
     char_class: string
     negated: int
 
 model RegexOp:
     atom: RegexAtom
-    quantifier: string // "exact", "star", "plus", "opt", "range"
+    quantifier: string
     min_count: int
     max_count: int
 
@@ -174,7 +204,7 @@ fn char_class_match(cc: string, b: int, ignore_case: int) -> int:
     let sz: int = len(cc)
     while i < sz:
         if i + 2 < sz:
-            if byte_at(cc, i + 1) == 45: // '-' range
+            if byte_at(cc, i + 1) == 45:
                 let mut r_start: int = byte_at(cc, i)
                 let mut r_end: int = byte_at(cc, i + 2)
                 if ignore_case == 1:
@@ -192,7 +222,6 @@ fn char_class_match(cc: string, b: int, ignore_case: int) -> int:
         i = i + 1
     return 0
 
-// Parse single branch expression
 fn compile_single_branch(branch_str: string, ignore_case: int) -> RegexBranch:
     let ops: vector[RegexOp] = []
     let blen: int = len(branch_str)
@@ -202,13 +231,13 @@ fn compile_single_branch(branch_str: string, ignore_case: int) -> RegexBranch:
 
     let mut pos: int = 0
     if blen > 0:
-        if byte_at(branch_str, 0) == 94: // '^'
+        if byte_at(branch_str, 0) == 94:
             anchor_start = 1
             pos = 1
 
     let mut end_pos: int = blen
     if end_pos > pos:
-        if byte_at(branch_str, end_pos - 1) == 36: // '$'
+        if byte_at(branch_str, end_pos - 1) == 36:
             anchor_end = 1
             end_pos = end_pos - 1
 
@@ -218,97 +247,94 @@ fn compile_single_branch(branch_str: string, ignore_case: int) -> RegexBranch:
 
         let mut atom: RegexAtom = RegexAtom("char", b, "", 0)
 
-        if b == 46: // '.'
+        if b == 46:
             atom = RegexAtom("dot", 0, "", 0)
-        elif b == 91: // '['
+        elif b == 91:
             let mut cc: string = ""
             let mut neg: int = 0
             if pos < end_pos:
-                if byte_at(branch_str, pos) == 94: // '^'
+                if byte_at(branch_str, pos) == 94:
                     neg = 1
                     pos = pos + 1
             while pos < end_pos:
                 let cb: int = byte_at(branch_str, pos)
                 pos = pos + 1
-                if cb == 93: // ']'
+                if cb == 93:
                     break
                 cc = cc + chr(cb)
             atom = RegexAtom("class", 0, cc, neg)
-        elif b == 92: // '\'
+        elif b == 92:
             if pos < end_pos:
                 let esc: int = byte_at(branch_str, pos)
                 pos = pos + 1
-                if esc == 100: // \d
+                if esc == 100:
                     atom = RegexAtom("class", 0, "0-9", 0)
-                elif esc == 68: // \D
+                elif esc == 68:
                     atom = RegexAtom("class", 0, "0-9", 1)
-                elif esc == 119: // \w
+                elif esc == 119:
                     atom = RegexAtom("class", 0, "a-zA-Z0-9_", 0)
-                elif esc == 87: // \W
+                elif esc == 87:
                     atom = RegexAtom("class", 0, "a-zA-Z0-9_", 1)
-                elif esc == 115: // \s
+                elif esc == 115:
                     atom = RegexAtom("class", 0, " \t\r\n", 0)
-                elif esc == 83: // \S
+                elif esc == 83:
                     atom = RegexAtom("class", 0, " \t\r\n", 1)
-                elif esc == 98: // \b
+                elif esc == 98:
                     atom = RegexAtom("boundary", 0, "", 0)
-                elif esc == 66: // \B
+                elif esc == 66:
                     atom = RegexAtom("non_boundary", 0, "", 0)
-                elif esc == 116: // \t
+                elif esc == 116:
                     atom = RegexAtom("char", 9, "", 0)
-                elif esc == 110: // \n
+                elif esc == 110:
                     atom = RegexAtom("char", 10, "", 0)
-                elif esc == 114: // \r
+                elif esc == 114:
                     atom = RegexAtom("char", 13, "", 0)
                 else:
                     atom = RegexAtom("char", esc, "", 0)
-        elif b == 40: // '(' - start group
+        elif b == 40:
             if pos + 1 < end_pos and byte_at(branch_str, pos) == 63 and byte_at(branch_str, pos + 1) == 58:
-                // non-capturing group (?:...)
                 pos = pos + 2
             continue
-        elif b == 41: // ')' - end group
+        elif b == 41:
             continue
         else:
             atom = RegexAtom("char", b, "", 0)
 
-        // Determine quantifier: exact, star, plus, opt, range {N,M}
         let mut quant: string = "exact"
         let mut min_c: int = 1
         let mut max_c: int = 1
 
         if pos < end_pos:
             let qb: int = byte_at(branch_str, pos)
-            if qb == 42: // '*'
+            if qb == 42:
                 quant = "star"
                 min_c = 0
                 max_c = 999999
                 pos = pos + 1
-            elif qb == 43: // '+'
+            elif qb == 43:
                 quant = "plus"
                 min_c = 1
                 max_c = 999999
                 pos = pos + 1
-            elif qb == 63: // '?'
+            elif qb == 63:
                 quant = "opt"
                 min_c = 0
                 max_c = 1
                 pos = pos + 1
-            elif qb == 123: // '{' range quantifier
+            elif qb == 123:
                 let mut num_str: string = ""
                 pos = pos + 1
                 while pos < end_pos:
                     let rb: int = byte_at(branch_str, pos)
                     pos = pos + 1
-                    if rb == 125: // '}'
+                    if rb == 125:
                         break
                     num_str = num_str + chr(rb)
-                
-                // Parse {N} or {N,M} or {N,}
+
                 let mut comma_pos: int = -1
                 let mut cp_i: int = 0
                 while cp_i < len(num_str):
-                    if byte_at(num_str, cp_i) == 44: // ','
+                    if byte_at(num_str, cp_i) == 44:
                         comma_pos = cp_i
                         break
                     cp_i = cp_i + 1
@@ -334,9 +360,8 @@ fn compile_single_branch(branch_str: string, ignore_case: int) -> RegexBranch:
 
     return RegexBranch(anchor_start, anchor_end, ops)
 
-// Split pattern by top-level pipe '|'
 fn split_alternations(pattern: string) -> vector[string]:
-    let mut parts: vector[string] = []
+    let parts: vector[string] = []
     let plen: int = len(pattern)
     let mut cur: string = ""
     let mut in_class: int = 0
@@ -344,18 +369,18 @@ fn split_alternations(pattern: string) -> vector[string]:
 
     while i < plen:
         let b: int = byte_at(pattern, i)
-        if b == 92: // '\'
+        if b == 92:
             cur = cur + chr(b)
             if i + 1 < plen:
                 i = i + 1
                 cur = cur + chr(byte_at(pattern, i))
-        elif b == 91: // '['
+        elif b == 91:
             in_class = 1
             cur = cur + chr(b)
-        elif b == 93: // ']'
+        elif b == 93:
             in_class = 0
             cur = cur + chr(b)
-        elif b == 124 and in_class == 0: // '|'
+        elif b == 124 and in_class == 0:
             parts.push(cur)
             cur = ""
         else:
@@ -365,7 +390,6 @@ fn split_alternations(pattern: string) -> vector[string]:
     parts.push(cur)
     return parts
 
-// Detect whether pattern has metacharacters
 fn has_regex_metacharacters(p: string) -> int:
     let plen: int = len(p)
     let mut i: int = 0
@@ -376,7 +400,6 @@ fn has_regex_metacharacters(p: string) -> int:
         i = i + 1
     return 0
 
-// Main compiler entrypoint
 fn regex_compile(pattern: string, ignore_case: int, word_boundary: int) -> RegexPattern:
     let bm: BmPattern = bm_compile(pattern, ignore_case)
     let mut is_lit: int = 0
@@ -384,7 +407,7 @@ fn regex_compile(pattern: string, ignore_case: int, word_boundary: int) -> Regex
         is_lit = 1
 
     let alt_strings: vector[string] = split_alternations(pattern)
-    let mut branches: vector[RegexBranch] = []
+    let branches: vector[RegexBranch] = []
     let mut k: int = 0
     while k < len(alt_strings):
         branches.push(compile_single_branch(alt_strings[k], ignore_case))
@@ -392,17 +415,16 @@ fn regex_compile(pattern: string, ignore_case: int, word_boundary: int) -> Regex
 
     return RegexPattern(pattern, branches, ignore_case, word_boundary, is_lit, bm)
 
-// Match single atom against a byte
 fn regex_match_atom(atom: RegexAtom, b: int, ignore_case: int) -> int:
     if atom.kind == "dot":
         return 1
     if atom.kind == "class":
         let m: int = char_class_match(atom.char_class, b, ignore_case)
         if atom.negated == 1:
-            if m == 1: return 0
+            if m == 1:
+                return 0
             return 1
         return m
-    // Plain char
     let mut c1: int = atom.ch
     let mut c2: int = b
     if ignore_case == 1:
@@ -412,8 +434,7 @@ fn regex_match_atom(atom: RegexAtom, b: int, ignore_case: int) -> int:
         return 1
     return 0
 
-// Recursive branch matcher
-fn match_branch_ops(branch: RegexBranch, line: string, op_i: int, cur: int, ignore_case: int) -> int:
+fn match_branch_ops(&branch: RegexBranch, line: string, op_i: int, cur: int, ignore_case: int) -> int:
     let llen: int = len(line)
     if op_i >= len(branch.ops):
         if branch.anchor_end == 1:
@@ -423,7 +444,6 @@ fn match_branch_ops(branch: RegexBranch, line: string, op_i: int, cur: int, igno
 
     let op: RegexOp = branch.ops[op_i]
 
-    // Zero-width boundary assertions
     if op.atom.kind == "boundary":
         if is_word_boundary(line, cur) == 1:
             return match_branch_ops(branch, line, op_i + 1, cur, ignore_case)
@@ -433,7 +453,6 @@ fn match_branch_ops(branch: RegexBranch, line: string, op_i: int, cur: int, igno
             return match_branch_ops(branch, line, op_i + 1, cur, ignore_case)
         return -1
 
-    // Exact single match optimization
     if op.quantifier == "exact":
         if cur >= llen:
             return -1
@@ -441,7 +460,6 @@ fn match_branch_ops(branch: RegexBranch, line: string, op_i: int, cur: int, igno
             return -1
         return match_branch_ops(branch, line, op_i + 1, cur + 1, ignore_case)
 
-    // Range / Quantifier handling (*, +, ?, {N,M})
     let mut max_possible: int = cur
     while max_possible < llen and (max_possible - cur) < op.max_count:
         if regex_match_atom(op.atom, byte_at(line, max_possible), ignore_case) == 1:
@@ -453,7 +471,6 @@ fn match_branch_ops(branch: RegexBranch, line: string, op_i: int, cur: int, igno
     if actual_matched < op.min_count:
         return -1
 
-    // Greedy backtracking: try from max down to min
     let mut try_len: int = actual_matched
     while try_len >= op.min_count:
         let res: int = match_branch_ops(branch, line, op_i + 1, cur + try_len, ignore_case)
@@ -463,18 +480,16 @@ fn match_branch_ops(branch: RegexBranch, line: string, op_i: int, cur: int, igno
 
     return -1
 
-fn match_branch_at(branch: RegexBranch, line: string, start_idx: int, ignore_case: int) -> int:
+fn match_branch_at(&branch: RegexBranch, line: string, start_idx: int, ignore_case: int) -> int:
     return match_branch_ops(branch, line, 0, start_idx, ignore_case)
 
-// Line-level evaluator returning all match spans
-fn regex_find_in_line(reg: RegexPattern, line: string) -> MatchResult:
+fn regex_find_in_line(&reg: RegexPattern, line: string) -> MatchResult:
     let empty_spans: vector[MatchSpan] = []
 
-    // Boyer-Moore literal fast path
     if reg.is_literal_only == 1:
         return bm_find_in_line(reg.bm, line, reg.word_boundary)
 
-    let mut spans: vector[MatchSpan] = []
+    let spans: vector[MatchSpan] = []
     let llen: int = len(line)
 
     let mut b_idx: int = 0

@@ -11,14 +11,6 @@
 // ------------------------------------------------------------------------------
 // Model:   WalkOptions
 // Purpose: Configures directory traversal depth and filtering rules.
-// Fields:
-//   include_hidden:   1 to inspect hidden files and dot-directories, 0 to skip
-//   no_ignore:        1 to bypass .gitignore rules, 0 to honor them
-//   follow_symlinks:  1 to traverse symbolic links, 0 to ignore
-//   max_depth:        Maximum recursion depth for filesystem traversal
-//   type_filters:     List of included file types (e.g. "cl", "rust", "c")
-//   type_not_filters: List of excluded file types
-//   glob_filters:     List of glob patterns to match or negate (e.g. "*.cl", "!*.tmp")
 // ------------------------------------------------------------------------------
 model WalkOptions:
     include_hidden: int
@@ -29,57 +21,57 @@ model WalkOptions:
     type_not_filters: vector[string]
     glob_filters: vector[string]
 
-// ------------------------------------------------------------------------------
-// Function: walk_options_default
-// Syntax:   fn walk_options_default() -> WalkOptions
-// Purpose:  Returns standard default traversal options (no hidden, honor gitignore, max depth 100).
-// ------------------------------------------------------------------------------
 fn walk_options_default() -> WalkOptions:
     let empty_t: vector[string] = []
     let empty_tn: vector[string] = []
     let empty_g: vector[string] = []
     return WalkOptions(0, 0, 0, 100, empty_t, empty_tn, empty_g)
 
-// ------------------------------------------------------------------------------
-// Function: is_ignored_dir
-// Syntax:   fn is_ignored_dir(name: string) -> int
-// Purpose:  Identifies common build and metadata directories (.git, node_modules, target, etc.)
-//           that should always be excluded from search by default.
-// ------------------------------------------------------------------------------
 fn is_ignored_dir(name: string) -> int:
     if name == ".git" or name == "node_modules" or name == "target" or name == "build" or name == ".zk_cache" or name == ".cl_cache" or name == ".vscode" or name == ".idea":
         return 1
     return 0
 
-// ------------------------------------------------------------------------------
-// Function: is_binary_file
-// Syntax:   fn is_binary_file(filepath: string) -> int
-// Purpose:  Inspects the initial 1024 bytes of a file for NULL bytes (0x00) to detect binary payloads.
-// ------------------------------------------------------------------------------
-fn is_binary_file(filepath: string) -> int:
-    content := file_read(filepath)
+fn is_binary_content(content: string) -> int:
     sz := len(content)
     let mut check_len: int = 1024
     if check_len > sz:
         check_len = sz
-
-    let mut i: int = 0
-    while i < check_len:
-        b := byte_at(content, i)
-        if b == 0:
-            return 1 // Null byte found -> binary file!
-        i = i + 1
+    unsafe:
+        p := str_cstr(content)
+        let mut i: int = 0
+        while i < check_len:
+            if ptr_read_u8(ptr_add(p, i)) == 0:
+                return 1
+            i = i + 1
     return 0
 
-// ------------------------------------------------------------------------------
-// Filename and Extension Utilities
-// ------------------------------------------------------------------------------
+fn is_binary_file(filepath: string) -> int:
+    // Inspect first 1024 bytes without reading full multi-MB files when possible
+    unsafe:
+        fd := sys_posix_open_ro(filepath)
+        if fd >= 0:
+            buf := mem_alloc(1024)
+            n := sys_posix_read(fd, buf, 1024)
+            sys_posix_close(fd)
+            let mut is_bin: int = 0
+            let mut i: int = 0
+            while i < n:
+                if ptr_read_u8(ptr_add(buf, i)) == 0:
+                    is_bin = 1
+                    break
+                i = i + 1
+            mem_free(buf)
+            return is_bin
+    content := file_read(filepath)
+    return is_binary_content(content)
+
 fn get_filename(filepath: string) -> string:
     let sz: int = len(filepath)
     let mut last_slash: int = -1
     let mut i: int = 0
     while i < sz:
-        if byte_at(filepath, i) == 47: // '/'
+        if byte_at(filepath, i) == 47:
             last_slash = i
         i = i + 1
     if last_slash >= 0 and last_slash + 1 < sz:
@@ -92,9 +84,9 @@ fn get_extension(filepath: string) -> string:
     let mut i: int = sz - 1
     while i >= 0:
         b := byte_at(filepath, i)
-        if b == 47: // '/'
+        if b == 47:
             break
-        if b == 46: // '.'
+        if b == 46:
             last_dot = i
             break
         i = i - 1
@@ -102,9 +94,6 @@ fn get_extension(filepath: string) -> string:
         return substring(filepath, last_dot, sz - last_dot)
     return ""
 
-// ------------------------------------------------------------------------------
-// Glob Pattern Matcher
-// ------------------------------------------------------------------------------
 fn glob_match_inner(pat: string, text: string) -> int:
     let p_len: int = len(pat)
     let t_len: int = len(text)
@@ -114,10 +103,10 @@ fn glob_match_inner(pat: string, text: string) -> int:
     let mut match_t: int = -1
 
     while t < t_len:
-        if p < p_len and (byte_at(pat, p) == byte_at(text, t) or byte_at(pat, p) == 63): // '?'
+        if p < p_len and (byte_at(pat, p) == byte_at(text, t) or byte_at(pat, p) == 63):
             p = p + 1
             t = t + 1
-        elif p < p_len and byte_at(pat, p) == 42: // '*'
+        elif p < p_len and byte_at(pat, p) == 42:
             star_p = p
             p = p + 1
             match_t = t
@@ -138,7 +127,7 @@ fn glob_match_inner(pat: string, text: string) -> int:
 fn glob_matches(glob: string, filepath: string) -> int:
     let mut pat: string = glob
     let mut inverted: int = 0
-    if len(pat) > 0 and byte_at(pat, 0) == 33: // '!'
+    if len(pat) > 0 and byte_at(pat, 0) == 33:
         inverted = 1
         pat = substring(pat, 1, len(pat) - 1)
 
@@ -155,11 +144,8 @@ fn glob_matches(glob: string, filepath: string) -> int:
         return 1
     return matched
 
-// ------------------------------------------------------------------------------
-// File Type System
-// ------------------------------------------------------------------------------
 fn match_file_type(t: string, ext: string) -> int:
-    if t == "cl" and ext == ".cl":
+    if t == "cl" and (ext == ".cl" or ext == ".zk"):
         return 1
     if t == "rust" and ext == ".rs":
         return 1
@@ -199,7 +185,7 @@ fn match_file_type(t: string, ext: string) -> int:
 
 fn print_type_list():
     println("c: *.c, *.h")
-    println("cl: *.cl")
+    println("cl: *.cl, *.zk")
     println("cpp: *.cpp, *.cc, *.cxx, *.hpp, *.hxx")
     println("css: *.css, *.scss, *.sass")
     println("go: *.go")
@@ -217,10 +203,9 @@ fn print_type_list():
     println("txt: *.txt")
     println("yaml: *.yaml, *.yml")
 
-fn is_file_allowed(filepath: string, opts: WalkOptions) -> int:
+fn is_file_allowed(filepath: string, &opts: WalkOptions) -> int:
     ext := get_extension(filepath)
 
-    // Check type exclusions (-T / --type-not)
     let num_not: int = len(opts.type_not_filters)
     let mut i: int = 0
     while i < num_not:
@@ -229,7 +214,6 @@ fn is_file_allowed(filepath: string, opts: WalkOptions) -> int:
             return 0
         i = i + 1
 
-    // Check type inclusions (-t / --type)
     let num_types: int = len(opts.type_filters)
     if num_types > 0:
         let mut type_ok: int = 0
@@ -243,7 +227,6 @@ fn is_file_allowed(filepath: string, opts: WalkOptions) -> int:
         if type_ok == 0:
             return 0
 
-    // Check glob patterns (-g / --glob)
     let num_globs: int = len(opts.glob_filters)
     if num_globs > 0:
         let mut g_idx: int = 0
@@ -255,9 +238,6 @@ fn is_file_allowed(filepath: string, opts: WalkOptions) -> int:
 
     return 1
 
-// ------------------------------------------------------------------------------
-// Gitignore Parser
-// ------------------------------------------------------------------------------
 fn parse_gitignore(dir_path: string) -> vector[string]:
     let rules: vector[string] = []
     let gitignore_path: string = dir_path + "/.gitignore"
@@ -266,27 +246,25 @@ fn parse_gitignore(dir_path: string) -> vector[string]:
 
     content := file_read(gitignore_path)
     let sz: int = len(content)
-    let mut cur: string = ""
+    let mut start: int = 0
     let mut i: int = 0
 
     while i < sz:
         b := byte_at(content, i)
         if b == 10 or b == 13:
-            if len(cur) > 0:
-                if byte_at(cur, 0) != 35: // '#'
-                    rules.push(cur)
-                cur = ""
-        else:
-            cur = cur + chr(b)
+            if i > start:
+                if byte_at(content, start) != 35:
+                    rules.push(substring(content, start, i - start))
+            start = i + 1
         i = i + 1
 
-    if len(cur) > 0:
-        if byte_at(cur, 0) != 35:
-            rules.push(cur)
+    if sz > start:
+        if byte_at(content, start) != 35:
+            rules.push(substring(content, start, sz - start))
 
     return rules
 
-fn matches_any_rule(filename: string, rules: vector[string]) -> int:
+fn matches_any_rule(filename: string, &rules: vector[string]) -> int:
     let mut i: int = 0
     let sz: int = len(rules)
     while i < sz:
@@ -296,14 +274,8 @@ fn matches_any_rule(filename: string, rules: vector[string]) -> int:
         i = i + 1
     return 0
 
-// ------------------------------------------------------------------------------
-// Function: walk_collect_files
-// Syntax:   fn walk_collect_files(dir_path: string, opts: WalkOptions, depth: int) -> vector[string]
-// Purpose:  Recursively traverses directories using native `fs_list_dir`, applying gitignore,
-//           hidden filters, type filters, glob filters, and binary file checks.
-// ------------------------------------------------------------------------------
-fn walk_collect_files(dir_path: string, opts: WalkOptions, depth: int) -> vector[string]:
-    let mut out_files: vector[string] = []
+fn walk_collect_files(dir_path: string, &opts: WalkOptions, depth: int) -> vector[string]:
+    let out_files: vector[string] = []
     if depth > opts.max_depth:
         return out_files
 
@@ -317,10 +289,10 @@ fn walk_collect_files(dir_path: string, opts: WalkOptions, depth: int) -> vector
 
     while i < sz:
         item := items[i]
-        
+
         let mut is_hidden: int = 0
         if len(item) > 0:
-            if byte_at(item, 0) == 46: // '.'
+            if byte_at(item, 0) == 46:
                 is_hidden = 1
 
         let mut skip_item: int = 0
@@ -354,15 +326,10 @@ fn walk_collect_files(dir_path: string, opts: WalkOptions, depth: int) -> vector
         i = i + 1
     return out_files
 
-// ------------------------------------------------------------------------------
-// Function: walk_directory
-// Syntax:   fn walk_directory(root_path: string, opts: WalkOptions) -> vector[string]
-// Purpose:  Public entrypoint for file collection. Handles both single files and recursive directory trees.
-// ------------------------------------------------------------------------------
-fn walk_directory(root_path: string, opts: WalkOptions) -> vector[string]:
+fn walk_directory(root_path: string, &opts: WalkOptions) -> vector[string]:
     if fs_is_dir(root_path) == 1:
         return walk_collect_files(root_path, opts, 0)
-    let mut files: vector[string] = []
+    let files: vector[string] = []
     if file_exists(root_path) == 1:
         if is_binary_file(root_path) == 0:
             if is_file_allowed(root_path, opts) == 1:
